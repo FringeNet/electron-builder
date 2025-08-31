@@ -178,6 +178,13 @@ export function checkIsRangesSupported(response: IncomingMessage, reject: (error
     return true
   }
 
+  // TEMPORARY WORKAROUND: Allow 200 responses from githubusercontent.com
+  // GitHub's CDN (Azure Blob Storage) supports ranges but may not always return Accept-Ranges header
+  if (response.statusCode === 200 && response.url && response.url.includes('githubusercontent.com')) {
+    console.debug(`Range support check: 200 response from githubusercontent.com - allowing (temporary workaround)`)
+    return true
+  }
+
   // For other 2xx responses, check Accept-Ranges header
   const acceptRanges = safeGetHeader(response, "accept-ranges")
   console.debug(`Range support check: Accept-Ranges header = "${acceptRanges}"`)
