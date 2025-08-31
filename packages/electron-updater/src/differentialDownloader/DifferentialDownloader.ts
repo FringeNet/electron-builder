@@ -1,4 +1,4 @@
-import { BlockMapDataHolder, DigestTransform, HttpExecutor, configureRequestUrl, configureRequestOptions, safeGetHeader } from "builder-util-runtime"
+import { BlockMapDataHolder, DigestTransform, HttpExecutor, configureRequestUrl, configureRequestOptions, safeGetHeader, configureRequestOptionsFromUrl } from "builder-util-runtime"
 import { BlockMap } from "builder-util-runtime/out/blockMapApi"
 import { close, open } from "fs-extra"
 import { createWriteStream } from "fs"
@@ -253,9 +253,8 @@ export abstract class DifferentialDownloader {
             if (redirectUrl) {
               this.logger?.debug?.(`Redirect URL: ${removeQuery(redirectUrl)}`)
 
-              // Create new request options for the redirect URL
-              const redirectOptions = this.createRequestOptions()
-              configureRequestUrl(new URL(redirectUrl), redirectOptions)
+              // Create new request options for the redirect URL using proper redirect handling
+              const redirectOptions = HttpExecutor.prepareRedirectUrlOptions(redirectUrl, requestOptions)
               redirectOptions.headers!.range = requestOptions.headers!.range
 
               // Make the redirect request
