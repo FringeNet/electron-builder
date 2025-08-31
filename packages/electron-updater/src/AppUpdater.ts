@@ -32,11 +32,16 @@ import type { TypedEmitter } from "tiny-typed-emitter"
 import Session = Electron.Session
 import type { AuthInfo } from "electron"
 import { gunzipSync, gzipSync } from "zlib"
-import { blockmapFiles } from "./util"
+import { blockmapFiles, newUrlFromBase } from "./util"
 import { DifferentialDownloaderOptions } from "./differentialDownloader/DifferentialDownloader"
 import { GenericDifferentialDownloader } from "./differentialDownloader/GenericDifferentialDownloader"
 import { DOWNLOAD_PROGRESS, Logger, ResolvedUpdateFileInfo, UPDATE_DOWNLOADED, UpdateCheckResult, UpdateDownloadedEvent, UpdaterSignal } from "./types"
 import { VerifyUpdateSupport } from "./main"
+
+// Add escapeRegExp function
+function escapeRegExp(string: string): string {
+  return string.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+}
 
 export type AppUpdaterEvents = {
   error: (error: Error, message?: string) => void
@@ -607,6 +612,14 @@ export abstract class AppUpdater extends (EventEmitter as new () => TypedEmitter
   protected abstract doDownloadUpdate(downloadUpdateOptions: DownloadUpdateOptions): Promise<Array<string>>
 
   /**
+   * Check if the provider is a GitHub-based provider
+   * @private
+   */
+  private isGitHubProvider(provider: Provider<any>): boolean {
+    return provider.constructor.name.includes("GitHub") || provider.constructor.name.includes("PrivateGitHub")
+  }
+
+  /**
    * Restarts the app and installs the update after it has been downloaded.
    * It should only be called after `update-downloaded` has been emitted.
    *
@@ -628,16 +641,25 @@ export abstract class AppUpdater extends (EventEmitter as new () => TypedEmitter
 
   private computeRequestHeaders(provider: Provider<any>): OutgoingHttpHeaders {
     const fileExtraDownloadHeaders = provider.fileExtraDownloadHeaders
+    this._logger.debug?.(`[DEBUG] Provider type: ${provider.constructor.name}`)
+    this._logger.debug?.(`[DEBUG] fileExtraDownloadHeaders: ${JSON.stringify(fileExtraDownloadHeaders, null, 2)}`)
+    this._logger.debug?.(`[DEBUG] this.requestHeaders: ${JSON.stringify(this.requestHeaders, null, 2)}`)
+
     if (fileExtraDownloadHeaders != null) {
       const requestHeaders = this.requestHeaders
-      return requestHeaders == null
-        ? fileExtraDownloadHeaders
-        : {
-            ...fileExtraDownloadHeaders,
-            ...requestHeaders,
-          }
+      const result =
+        requestHeaders == null
+          ? fileExtraDownloadHeaders
+          : {
+              ...fileExtraDownloadHeaders,
+              ...requestHeaders,
+            }
+      this._logger.debug?.(`[DEBUG] Computed request headers: ${JSON.stringify(result, null, 2)}`)
+      return result
     }
-    return this.computeFinalHeaders({ accept: "*/*" })
+    const result = this.computeFinalHeaders({ accept: "*/*" })
+    this._logger.debug?.(`[DEBUG] Fallback request headers: ${JSON.stringify(result, null, 2)}`)
+    return result
   }
 
   private async getOrCreateStagingUserId(): Promise<string> {
@@ -809,22 +831,107 @@ export abstract class AppUpdater extends (EventEmitter as new () => TypedEmitter
       if (this._testOnlyOptions != null && !this._testOnlyOptions.isUseDifferentialDownload) {
         return true
       }
-      const blockmapFileUrls = blockmapFiles(fileInfo.url, this.app.version, downloadUpdateOptions.updateInfoAndProvider.info.version, this.previousBlockmapBaseUrlOverride)
+
+      // Check if this is a GitHub provider and use assets for blockmap URLs
+      let blockmapFileUrls: URL[]
+      const updateInfo = downloadUpdateOptions.updateInfoAndProvider.info
+
+      // Check if provider is GitHub-based and has assets
+      if (this.isGitHubProvider(provider) && (updateInfo as any).assets) {
+        const assets = (updateInfo as any).assets
+        // Find the installer asset that matches our fileInfo URL to get the correct filename
+        const currentAsset = assets.find((asset: any) => asset.url === fileInfo.url.href)
+        const installerName = currentAsset ? currentAsset.name : path.basename(fileInfo.url.pathname)
+        const blockmapName = installerName + ".blockmap"
+
+        this._logger.info(`[DEBUG] Looking for blockmap asset with name: "${blockmapName}"`)
+
+        // Find the blockmap asset by name
+        const blockmapAsset = assets.find((asset: any) => asset.name === blockmapName)
+        if (blockmapAsset) {
+          this._logger.info(`[DEBUG] Found blockmap asset: ${blockmapAsset.name} (ID: ${blockmapAsset.id})`)
+
+          // For new blockmap, use the asset URL
+          const newBlockmapUrl = new URL(blockmapAsset.url)
+
+          // For old blockmap, try to find it in assets or construct from previous version
+          const oldBlockmapName = installerName.replace(updateInfo.version, this.app.version) + ".blockmap"
+          const oldBlockmapAsset = assets.find((asset: any) => asset.name === oldBlockmapName)
+
+          if (oldBlockmapAsset) {
+            this._logger.info(`[DEBUG] Found old blockmap asset: ${oldBlockmapAsset.name} (ID: ${oldBlockmapAsset.id})`)
+            blockmapFileUrls = [new URL(oldBlockmapAsset.url), newBlockmapUrl]
+          } else {
+            this._logger.info(`[DEBUG] Old blockmap asset "${oldBlockmapName}" not found in assets, using constructed URL`)
+            // Fallback to constructing old blockmap URL if not found in assets
+            const oldBlockmapUrl = newUrlFromBase(`${fileInfo.url.pathname.replace(new RegExp(escapeRegExp(updateInfo.version), "g"), this.app.version)}.blockmap`, fileInfo.url)
+            blockmapFileUrls = [oldBlockmapUrl, newBlockmapUrl]
+          }
+
+          this._logger.info(`[DEBUG] Using GitHub assets for blockmap URLs - Old: ${blockmapFileUrls[0].href}, New: ${blockmapFileUrls[1].href}`)
+        } else {
+          // Fallback to generic method if blockmap asset not found
+          this._logger.warn(`[DEBUG] Blockmap asset "${blockmapName}" not found in GitHub release assets, falling back to generic method`)
+          this._logger.info(`[DEBUG] Available assets: ${assets.map((a: any) => `${a.name} (ID: ${a.id})`).join(", ")}`)
+          blockmapFileUrls = blockmapFiles(fileInfo.url, this.app.version, downloadUpdateOptions.updateInfoAndProvider.info.version, this.previousBlockmapBaseUrlOverride)
+        }
+      } else {
+        // Use generic method for non-GitHub providers
+        blockmapFileUrls = blockmapFiles(fileInfo.url, this.app.version, downloadUpdateOptions.updateInfoAndProvider.info.version, this.previousBlockmapBaseUrlOverride)
+      }
+
       this._logger.info(`Download block maps (old: "${blockmapFileUrls[0]}", new: ${blockmapFileUrls[1]})`)
+      this._logger.info(`[DEBUG] Blockmap URLs constructed - Old: ${blockmapFileUrls[0].href}, New: ${blockmapFileUrls[1].href}`)
+      this._logger.info(`[DEBUG] Current app version: ${this.app.version}, Target version: ${downloadUpdateOptions.updateInfoAndProvider.info.version}`)
 
       const downloadBlockMap = async (url: URL): Promise<BlockMap> => {
+        this._logger.info(`[DEBUG] Starting blockmap download from: ${url.href}`)
+        this._logger.info(`[DEBUG] Request headers: ${JSON.stringify(downloadUpdateOptions.requestHeaders, null, 2)}`)
         const data = await this.httpExecutor.downloadToBuffer(url, {
           headers: downloadUpdateOptions.requestHeaders,
           cancellationToken: downloadUpdateOptions.cancellationToken,
         })
 
+        this._logger.info(`[DEBUG] Blockmap download completed for: ${url.href}`)
+        this._logger.info(`[DEBUG] Downloaded data size: ${data ? data.length : "null"} bytes`)
+
         if (data == null || data.length === 0) {
+          this._logger.error(`[DEBUG] Blockmap data is null or empty for: ${url.href}`)
           throw new Error(`Blockmap "${url.href}" is empty`)
         }
 
+        // Log first 100 bytes for inspection
+        const previewData = data.slice(0, 100)
+        this._logger.info(`[DEBUG] First 100 bytes of blockmap data: ${previewData.toString("hex")} (as hex)`)
+        this._logger.info(`[DEBUG] First 100 bytes as string: ${previewData.toString()}`)
+
+        // Check if data appears to be gzipped
+        const isGzipped = data.length >= 2 && data[0] === 0x1f && data[1] === 0x8b
+        this._logger.info(`[DEBUG] Data appears to be gzipped: ${isGzipped}`)
+
         try {
-          return JSON.parse(gunzipSync(data).toString())
+          this._logger.info(`[DEBUG] Attempting to gunzip blockmap data...`)
+          const unzipped = gunzipSync(data)
+          this._logger.info(`[DEBUG] Gunzip successful, unzipped size: ${unzipped.length} bytes`)
+          this._logger.info(`[DEBUG] First 200 bytes of unzipped data: ${unzipped.slice(0, 200).toString()}`)
+
+          this._logger.info(`[DEBUG] Attempting to parse JSON...`)
+          const result = JSON.parse(unzipped.toString())
+          this._logger.info(`[DEBUG] JSON parsing successful`)
+          return result
         } catch (e: any) {
+          this._logger.error(`[DEBUG] Blockmap parsing failed for: ${url.href}`)
+          this._logger.error(`[DEBUG] Error type: ${e.constructor.name}`)
+          this._logger.error(`[DEBUG] Error message: ${e.message}`)
+          this._logger.error(`[DEBUG] Error stack: ${e.stack}`)
+
+          // Additional debugging for gunzip errors
+          if (e.message && e.message.includes("incorrect header check")) {
+            this._logger.error(`[DEBUG] Gunzip failed - data may not be gzipped or corrupted`)
+            this._logger.error(`[DEBUG] Raw data length: ${data.length}`)
+            this._logger.error(`[DEBUG] Magic bytes: ${data[0]?.toString(16)} ${data[1]?.toString(16)} (expected: 1f 8b for gzip)`)
+          }
+
           throw new Error(`Cannot parse blockmap "${url.href}", error: ${e}`)
         }
       }
@@ -932,7 +1039,6 @@ export interface DownloadNotification {
   title: string
 }
 
-/** @private */
 export interface TestOnlyUpdaterOptions {
   platform: ProviderPlatform
 

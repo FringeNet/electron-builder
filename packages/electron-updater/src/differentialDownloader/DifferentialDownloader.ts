@@ -1,4 +1,4 @@
-import { BlockMapDataHolder, createHttpError, DigestTransform, HttpExecutor, configureRequestUrl, configureRequestOptions } from "builder-util-runtime"
+import { BlockMapDataHolder, DigestTransform, HttpExecutor, configureRequestUrl, configureRequestOptions, safeGetHeader } from "builder-util-runtime"
 import { BlockMap } from "builder-util-runtime/out/blockMapApi"
 import { close, open } from "fs-extra"
 import { createWriteStream } from "fs"
@@ -43,12 +43,18 @@ export abstract class DifferentialDownloader {
     const result = {
       headers: {
         ...this.options.requestHeaders,
-        accept: "*/*",
+        // Only set default accept header if not already specified
+        ...(this.options.requestHeaders?.accept ? {} : { accept: "*/*" }),
       },
     }
     configureRequestUrl(this.options.newUrl, result)
     // user-agent, cache-control and other common options
     configureRequestOptions(result)
+
+    // Debug logging for headers
+    this.logger?.debug?.(`[DEBUG] DifferentialDownloader request headers: ${JSON.stringify(result.headers, null, 2)}`)
+    this.logger?.debug?.(`[DEBUG] DifferentialDownloader request URL: ${this.options.newUrl.href}`)
+
     return result
   }
 
@@ -189,13 +195,12 @@ export abstract class DifferentialDownloader {
 
       let w: any
       if (this.options.isUseMultipleRangeRequest) {
-        w = executeTasksUsingMultipleRangeRequests(this, tasks, firstStream, oldFileFd, reject)
+        w = executeTasksUsingMultipleRangeRequests(this, tasks, firstStream, oldFileFd, reject, this.logger)
         w(0)
         return
       }
 
       let downloadOperationCount = 0
-      let actualUrl: string | null = null
       this.logger.info(`Differential download: ${this.options.newUrl}`)
 
       const requestOptions = this.createRequestOptions()
@@ -236,10 +241,74 @@ export abstract class DifferentialDownloader {
           response.on("aborted", () => {
             reject(new Error("response has been aborted by the server"))
           })
-          // Electron net handles redirects automatically, our NodeJS test server doesn't use redirects - so, we don't check 3xx codes.
-          if (response.statusCode >= 400) {
-            reject(createHttpError(response))
+
+          this.logger?.debug?.(`HTTP response received: ${response.statusCode} ${response.statusMessage}`)
+
+          // Handle redirects at the response level
+          if (response.statusCode! >= 300 && response.statusCode! < 400) {
+            this.logger?.debug?.(`Redirect response (${response.statusCode}) - following redirect manually`)
+
+            // Get the redirect URL from the Location header
+            const redirectUrl = safeGetHeader(response, "location")
+            if (redirectUrl) {
+              this.logger?.debug?.(`Redirect URL: ${removeQuery(redirectUrl)}`)
+
+              // Create new request options for the redirect URL
+              const redirectOptions = this.createRequestOptions()
+              configureRequestUrl(new URL(redirectUrl), redirectOptions)
+              redirectOptions.headers!.range = requestOptions.headers!.range
+
+              // Make the redirect request
+              const redirectRequest = this.httpExecutor.createRequest(redirectOptions, redirectResponse => {
+                redirectResponse.on("error", reject)
+                redirectResponse.on("aborted", () => {
+                  reject(new Error("response has been aborted by the server"))
+                })
+
+                this.logger?.debug?.(`Redirect final response: ${redirectResponse.statusCode} ${redirectResponse.statusMessage}`)
+
+                // Check range support on the final response
+                if (!checkIsRangesSupported(redirectResponse, reject)) {
+                  this.logger?.debug?.(`Range support check failed for redirect response ${redirectResponse.statusCode}`)
+                  return
+                }
+
+                this.logger?.debug?.(`Range support validated on redirect, proceeding with download`)
+
+                redirectResponse.pipe(firstStream, {
+                  end: false,
+                })
+                redirectResponse.once("end", () => {
+                  if (downloadInfoTransform) {
+                    downloadInfoTransform.endRangeDownload()
+                  }
+
+                  if (++downloadOperationCount === 100) {
+                    downloadOperationCount = 0
+                    setTimeout(() => w(index), 1000)
+                  } else {
+                    w(index)
+                  }
+                })
+              })
+
+              this.httpExecutor.addErrorAndTimeoutHandlers(redirectRequest, reject)
+              redirectRequest.end()
+            } else {
+              reject(new Error("Redirect response missing Location header"))
+            }
+            return
           }
+
+          this.logger?.debug?.(`Final response (${response.statusCode}) - checking range support`)
+
+          // Check range support only on final responses
+          if (!checkIsRangesSupported(response, reject)) {
+            this.logger?.debug?.(`Range support check failed for response ${response.statusCode}`)
+            return
+          }
+
+          this.logger?.debug?.(`Range support validated, proceeding with download`)
 
           response.pipe(firstStream, {
             end: false,
@@ -257,12 +326,6 @@ export abstract class DifferentialDownloader {
               w(index)
             }
           })
-        })
-        request.on("redirect", (statusCode: number, method: string, redirectUrl: string) => {
-          this.logger.info(`Redirect to ${removeQuery(redirectUrl)}`)
-          actualUrl = redirectUrl
-          configureRequestUrl(new URL(actualUrl), requestOptions)
-          request.followRedirect()
         })
         this.httpExecutor.addErrorAndTimeoutHandlers(request, reject)
         request.end()
@@ -291,14 +354,31 @@ export abstract class DifferentialDownloader {
   private request(requestOptions: RequestOptions, dataHandler: (chunk: Buffer) => void): Promise<void> {
     return new Promise((resolve, reject) => {
       const request = this.httpExecutor.createRequest(requestOptions, response => {
-        if (!checkIsRangesSupported(response, reject)) {
-          return
-        }
-
         response.on("error", reject)
         response.on("aborted", () => {
           reject(new Error("response has been aborted by the server"))
         })
+
+        this.logger?.debug?.(`Remote bytes request - HTTP response: ${response.statusCode} ${response.statusMessage}`)
+
+        // Only check range support on final responses (not redirects)
+        if (response.statusCode! >= 300 && response.statusCode! < 400) {
+          this.logger?.debug?.(`Remote bytes request - Redirect response (${response.statusCode}) - allowing to pass through`)
+          // This is a redirect, let it pass through
+          response.on("data", dataHandler)
+          response.on("end", () => resolve())
+          return
+        }
+
+        this.logger?.debug?.(`Remote bytes request - Final response (${response.statusCode}) - checking range support`)
+
+        // Check range support only on final responses
+        if (!checkIsRangesSupported(response, reject)) {
+          this.logger?.debug?.(`Remote bytes request - Range support check failed for response ${response.statusCode}`)
+          return
+        }
+
+        this.logger?.debug?.(`Remote bytes request - Range support validated, reading data`)
 
         response.on("data", dataHandler)
         response.on("end", () => resolve())

@@ -10,7 +10,8 @@ export function executeTasksUsingMultipleRangeRequests(
   tasks: Array<Operation>,
   out: Writable,
   oldFileFd: number,
-  reject: (error: Error) => void
+  reject: (error: Error) => void,
+  logger?: any
 ): (taskOffset: number) => void {
   const w = (taskOffset: number): void => {
     if (taskOffset >= tasks.length) {
@@ -32,13 +33,14 @@ export function executeTasksUsingMultipleRangeRequests(
       },
       out,
       () => w(nextOffset),
-      reject
+      reject,
+      logger
     )
   }
   return w
 }
 
-function doExecuteTasks(differentialDownloader: DifferentialDownloader, options: PartListDataTask, out: Writable, resolve: () => void, reject: (error: Error) => void): void {
+function doExecuteTasks(differentialDownloader: DifferentialDownloader, options: PartListDataTask, out: Writable, resolve: () => void, reject: (error: Error) => void, logger?: any): void {
   let ranges = "bytes="
   let partCount = 0
   const partIndexToTaskIndex = new Map<number, number>()
@@ -71,9 +73,28 @@ function doExecuteTasks(differentialDownloader: DifferentialDownloader, options:
         const request = differentialDownloader.httpExecutor.createRequest(requestOptions, response => {
           response.on("error", reject)
 
-          if (!checkIsRangesSupported(response, reject)) {
+          logger?.debug?.(`Multiple range - single request - HTTP response: ${response.statusCode} ${response.statusMessage}`)
+
+          // Only check range support on final responses (not redirects)
+          if (response.statusCode! >= 300 && response.statusCode! < 400) {
+            logger?.debug?.(`Multiple range - single request - Redirect response (${response.statusCode}) - allowing to pass through`)
+            // This is a redirect, let it pass through
+            response.pipe(out, {
+              end: false,
+            })
+            response.once("end", () => w(index))
             return
           }
+
+          logger?.debug?.(`Multiple range - single request - Final response (${response.statusCode}) - checking range support`)
+
+          // Check range support only on final responses
+          if (!checkIsRangesSupported(response, reject)) {
+            logger?.debug?.(`Multiple range - single request - Range support check failed for response ${response.statusCode}`)
+            return
+          }
+
+          logger?.debug?.(`Multiple range - single request - Range support validated, proceeding with download`)
 
           response.pipe(out, {
             end: false,
@@ -92,9 +113,34 @@ function doExecuteTasks(differentialDownloader: DifferentialDownloader, options:
   const requestOptions = differentialDownloader.createRequestOptions()
   requestOptions.headers!.Range = ranges.substring(0, ranges.length - 2)
   const request = differentialDownloader.httpExecutor.createRequest(requestOptions, response => {
-    if (!checkIsRangesSupported(response, reject)) {
+    logger?.debug?.(`Multiple range - multipart request - HTTP response: ${response.statusCode} ${response.statusMessage}`)
+
+    // Only check range support on final responses (not redirects)
+    if (response.statusCode! >= 300 && response.statusCode! < 400) {
+      logger?.debug?.(`Multiple range - multipart request - Redirect response (${response.statusCode}) - allowing to pass through`)
+      // This is a redirect, let it pass through
+      const dicer = new DataSplitter(out, options, partIndexToTaskIndex, "", partIndexToLength, resolve)
+      dicer.on("error", reject)
+      response.pipe(dicer)
+
+      response.on("end", () => {
+        setTimeout(() => {
+          request.abort()
+          reject(new Error("Response ends without calling any handlers"))
+        }, 10000)
+      })
       return
     }
+
+    logger?.debug?.(`Multiple range - multipart request - Final response (${response.statusCode}) - checking range support`)
+
+    // Check range support only on final responses
+    if (!checkIsRangesSupported(response, reject)) {
+      logger?.debug?.(`Multiple range - multipart request - Range support check failed for response ${response.statusCode}`)
+      return
+    }
+
+    logger?.debug?.(`Multiple range - multipart request - Range support validated, parsing multipart response`)
 
     const contentType = safeGetHeader(response, "content-type")
     const m = /^multipart\/.+?\s*;\s*boundary=(?:"([^"]+)"|([^\s";]+))\s*$/i.exec(contentType)
@@ -119,18 +165,29 @@ function doExecuteTasks(differentialDownloader: DifferentialDownloader, options:
 }
 
 export function checkIsRangesSupported(response: IncomingMessage, reject: (error: Error) => void): boolean {
-  // Electron net handles redirects automatically, our NodeJS test server doesn't use redirects - so, we don't check 3xx codes.
+  // Handle error responses
   if (response.statusCode! >= 400) {
+    console.debug(`Range support check: Error response ${response.statusCode} - rejecting`)
     reject(createHttpError(response))
     return false
   }
 
-  if (response.statusCode !== 206) {
-    const acceptRanges = safeGetHeader(response, "accept-ranges")
-    if (acceptRanges == null || acceptRanges === "none") {
-      reject(new Error(`Server doesn't support Accept-Ranges (response code ${response.statusCode})`))
-      return false
-    }
+  // For 206 responses, we know ranges are supported
+  if (response.statusCode === 206) {
+    console.debug(`Range support check: 206 response - ranges are supported`)
+    return true
   }
+
+  // For other 2xx responses, check Accept-Ranges header
+  const acceptRanges = safeGetHeader(response, "accept-ranges")
+  console.debug(`Range support check: Accept-Ranges header = "${acceptRanges}"`)
+
+  if (acceptRanges == null || acceptRanges === "none") {
+    console.debug(`Range support check: Server doesn't support ranges (Accept-Ranges: ${acceptRanges})`)
+    reject(new Error(`Server doesn't support Accept-Ranges (response code ${response.statusCode})`))
+    return false
+  }
+
+  console.debug(`Range support check: Server supports ranges (Accept-Ranges: ${acceptRanges})`)
   return true
 }
